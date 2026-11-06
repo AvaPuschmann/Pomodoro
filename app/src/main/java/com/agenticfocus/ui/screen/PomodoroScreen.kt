@@ -103,7 +103,9 @@ fun PomodoroScreen(
                         .select { filter { eq("user_id", userId) } }
                         .decodeList<ActivePomodoroReadDto>()
                     val row = rows.firstOrNull()
-                    remoteDesktopSession = if (row?.platform == "desktop" && row.taskId != null)
+                    // Story 32-19 : on affiche le pomodoro de TOUT autre appareil (desktop ou web), pas seulement
+                    // « desktop » ; le minuteur d'Android écrit platform = "mobile" (c'est le sien : ignoré).
+                    remoteDesktopSession = if (row != null && row.platform != "mobile" && row.taskId != null)
                         ActivePomodoroDto(
                             userId = row.userId,
                             taskId = row.taskId,
