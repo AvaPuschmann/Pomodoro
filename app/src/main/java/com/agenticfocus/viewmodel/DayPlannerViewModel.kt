@@ -133,16 +133,14 @@ class DayPlannerViewModel(application: Application) : AndroidViewModel(applicati
                         val dao = AppDatabase.getInstance(getApplication()).dayTaskDao()
                         val task = dao.getById(activeId)
                         if (task != null) {
-                            val newCompleted = task.completedPomodoros + 1
-                            val allDone = task.plannedPomodoros > 0 && newCompleted >= task.plannedPomodoros
-                            val updated = task.copy(
-                                completedPomodoros = newCompleted,
-                                isCompleted = task.isCompleted || allDone,
-                                updatedAt = System.currentTimeMillis()
+                            // Le minuteur fait foi pour le nombre prévu : une tâche du backlog ou d'un projet a
+                            // souvent 0 prévu en base (non synchronisé car hors du jour affiché) → jamais « terminée ».
+                            val updated = com.agenticfocus.data.applyCompletedPomodoro(
+                                task, timerState.plannedPomodoros, System.currentTimeMillis()
                             )
                             dao.upsert(updated)
                             try { com.agenticfocus.data.sync.SyncEngine.upsertDayTask(updated) } catch (_: Exception) {}
-                            Log.d("DayPlannerVM", "Auto-incremented pomodoro for task $activeId : $newCompleted/${task.plannedPomodoros}, isCompleted=${updated.isCompleted}")
+                            Log.d("DayPlannerVM", "Auto-incremented pomodoro for task $activeId : ${updated.completedPomodoros}/${updated.plannedPomodoros}, isCompleted=${updated.isCompleted}")
                         } else {
                             Log.w("DayPlannerVM", "Active task $activeId not found in DB — increment skipped")
                         }
