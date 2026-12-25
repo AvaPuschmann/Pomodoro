@@ -354,7 +354,7 @@ object RealtimeSyncManager {
                     val pending = pendingFor(db, "domains")
                     db.domainDao().deleteAll()
                     domains.filterNot { pending.isPending(it.id) }.forEach { db.domainDao().insert(it.toEntity()) }
-                    pending.upserts.values.forEach { db.domainDao().insert(Json.decodeFromString<DomainDto>(it).toEntity()) }
+                    pending.upserts.values.forEach { json -> decodePending<DomainDto>(json)?.let { db.domainDao().insert(it.toEntity()) } }
                 }
                 Log.d(TAG, "Pulled ${domains.size} domains in ${System.currentTimeMillis() - tDomains}ms")
             } else {
@@ -371,7 +371,7 @@ object RealtimeSyncManager {
                     val pending = pendingFor(db, "task_templates")
                     db.taskTemplateDao().deleteAll()
                     templates.filterNot { pending.isPending(it.id) }.forEach { db.taskTemplateDao().insert(it.toEntity()) }
-                    pending.upserts.values.forEach { db.taskTemplateDao().insert(Json.decodeFromString<TaskTemplateDto>(it).toEntity()) }
+                    pending.upserts.values.forEach { json -> decodePending<TaskTemplateDto>(json)?.let { db.taskTemplateDao().insert(it.toEntity()) } }
                 }
                 Log.d(TAG, "Pulled ${templates.size} task_templates in ${System.currentTimeMillis() - tTemplates}ms")
             } else {
@@ -450,7 +450,7 @@ object RealtimeSyncManager {
                         val pending = pendingFor(db, "projects")
                         db.projectDao().deleteAll()
                         projects.filterNot { pending.isPending(it.id) }.forEach { db.projectDao().upsert(it.toEntity()) }
-                        pending.upserts.values.forEach { db.projectDao().upsert(Json.decodeFromString<ProjectDto>(it).toEntity()) }
+                        pending.upserts.values.forEach { json -> decodePending<ProjectDto>(json)?.let { db.projectDao().upsert(it.toEntity()) } }
                     }
                     Log.d(TAG, "Pulled ${projects.size} projects in ${System.currentTimeMillis() - tProjects}ms")
                 } else {
@@ -465,7 +465,7 @@ object RealtimeSyncManager {
                         val pending = pendingFor(db, "tags")
                         db.tagDao().deleteAll()
                         tags.filterNot { pending.isPending(it.id) }.forEach { db.tagDao().upsert(it.toEntity()) }
-                        pending.upserts.values.forEach { db.tagDao().upsert(Json.decodeFromString<TagDto>(it).toEntity()) }
+                        pending.upserts.values.forEach { json -> decodePending<TagDto>(json)?.let { db.tagDao().upsert(it.toEntity()) } }
                     }
                     Log.d(TAG, "Pulled ${tags.size} tags in ${System.currentTimeMillis() - tTags}ms")
                 } else {
@@ -563,6 +563,14 @@ object RealtimeSyncManager {
 
     private suspend fun pendingFor(db: AppDatabase, table: String): PendingMutations =
         pendingMutations(db.syncQueueDao().getAll(), table)
+
+    /** Un contenu illisible ne doit pas faire échouer toute la relecture. */
+    private inline fun <reified T> decodePending(json: String): T? = try {
+        Json.decodeFromString<T>(json)
+    } catch (e: Exception) {
+        Log.e(TAG, "Entrée de file illisible : ${e.message}")
+        null
+    }
 
     /**
      * Applique une tâche venue du serveur. Renvoie la tâche à renvoyer au serveur si un doublon de routine
