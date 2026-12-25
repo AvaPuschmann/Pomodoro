@@ -253,6 +253,17 @@ class FakeSyncQueueDao : SyncQueueDao {
     override suspend fun getAll(): List<SyncQueueEntity> =
         store.sortedBy { it.createdAt }
 
+    override suspend fun deleteById(id: String) {
+        store.removeIf { it.id == id }
+    }
+
+    override suspend fun incrementRetry(id: String) {
+        val idx = store.indexOfFirst { it.id == id }
+        if (idx >= 0) {
+            store[idx] = store[idx].copy(retryCount = store[idx].retryCount + 1)
+        }
+    }
+
     override suspend fun deleteSupersededUpserts(entityId: String, entityType: String, keepId: String) {
         store.removeIf { it.entityId == entityId && it.entityType == entityType && it.operation == "UPSERT" && it.id != keepId }
     }
