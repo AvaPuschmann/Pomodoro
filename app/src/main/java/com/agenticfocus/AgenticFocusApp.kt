@@ -9,6 +9,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
 import android.os.Build
+import android.util.Log
 import com.agenticfocus.data.db.AppDatabase
 import com.agenticfocus.data.supabase.SupabaseClientProvider
 import com.agenticfocus.data.sync.RealtimeSyncManager
@@ -19,6 +20,7 @@ import com.agenticfocus.worker.ReflectionReminderScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
 class AgenticFocusApp : Application() {
@@ -38,8 +40,22 @@ class AgenticFocusApp : Application() {
         syncScope.launch {
             SupabaseClientProvider.initialize(applicationContext)
             val db = AppDatabase.getInstance(applicationContext)
-            SyncEngine.initialize(applicationContext, db.syncQueueDao())
+            SyncEngine.initialize(
+                applicationContext,
+                db.syncQueueDao(),
+                onDayTaskSent = { id -> db.dayTaskDao().markServerConfirmed(id, System.currentTimeMillis()) }
+            )
             RealtimeSyncManager.initialize(db)
+            // Relance les envois en attente même si le réseau n'a jamais été coupé (panne du serveur).
+            // SyncEngine espace lui-même les essais de chaque entrée.
+            while (true) {
+                delay(30_000L)
+                try {
+                    SyncEngine.flushIfPending()
+                } catch (e: Exception) {
+                    Log.w("AgenticFocusApp", "Envoi de la file : ${e.message}")
+                }
+            }
         }
 
         registerNetworkCallback()
@@ -71,7 +87,7 @@ class AgenticFocusApp : Application() {
         cm.registerNetworkCallback(request, object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
                 SyncStatusManager.setSyncing()
-                syncScope.launch { SyncEngine.flush() }
+                syncScope.launch { SyncEngine.flush(force = true) }
             }
             override fun onLost(network: Network) {
                 SyncStatusManager.setOffline()

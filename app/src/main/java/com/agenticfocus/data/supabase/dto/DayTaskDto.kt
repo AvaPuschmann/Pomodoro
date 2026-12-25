@@ -67,7 +67,9 @@ fun DayTaskDto.toEntity() = DayTaskEntity(
     storyPoints = storyPoints, createdAt = createdAt,
     userId = userId, updatedAt = updatedAt, isCompleted = isCompleted,
     source = source, routineItemId = routineItemId,
-    note = note, impact = impact, urgency = urgency, dueDate = dueDate
+    note = note, impact = impact, urgency = urgency, dueDate = dueDate,
+    // Un DTO de tâche vient toujours du serveur : c'est la preuve qu'il possède cette ligne.
+    serverSyncedAt = System.currentTimeMillis()
 )
 
 fun DayTaskEntity.toDto(userId: String) = DayTaskDto(
