@@ -45,12 +45,15 @@ interface DayTaskDao {
     @Delete
     suspend fun delete(task: DayTaskEntity)
 
-    // A1 reconciliation — include orphan rows (user_id='') so they can be
-    // cleaned up by the reconciliation step (those rows are never in Supabase
-    // since Supabase queries filter by user_id, so they will be deleted as
-    // "absent from remote").
-    @Query("SELECT id FROM day_tasks WHERE user_id = :userId OR user_id = ''")
-    suspend fun getAllIdsForUser(userId: String): List<String>
+    /** Tâches dont le serveur a confirmé l'existence : les seules qu'une relecture peut supprimer. */
+    @Query("SELECT id FROM day_tasks WHERE user_id = :userId AND server_synced_at IS NOT NULL")
+    suspend fun getServerConfirmedIds(userId: String): List<String>
+
+    @Query("UPDATE day_tasks SET server_synced_at = :at WHERE id = :id")
+    suspend fun markServerConfirmed(id: String, at: Long)
+
+    @Query("SELECT * FROM day_tasks WHERE routine_item_id = :routineItemId AND date = :date AND id != :exceptId LIMIT 1")
+    suspend fun findRoutineDuplicate(routineItemId: String, date: String, exceptId: String): DayTaskEntity?
 
     // Update partiel project_id — utilisé par ProjectRepository.setProjectIdOnTask
     // (Story 17-6) pour lier/délier une tâche sans charger la row entière. Le

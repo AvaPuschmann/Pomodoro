@@ -4,6 +4,7 @@ import android.util.Log
 import androidx.room.withTransaction
 import com.agenticfocus.BuildConfig
 import com.agenticfocus.data.db.AppDatabase
+import com.agenticfocus.data.entity.DayTaskEntity
 import com.agenticfocus.data.supabase.SupabaseClientProvider
 import com.agenticfocus.data.supabase.dto.DailyReflectionDto
 import com.agenticfocus.data.supabase.dto.DayTaskDto
@@ -31,6 +32,8 @@ import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -39,6 +42,10 @@ import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.collect
 import kotlinx.coroutines.flow.onStart
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.contentOrNull
 
@@ -60,22 +67,75 @@ object RealtimeSyncManager {
     private const val PERIODIC_INTERVAL_MS = 300_000L // 5 minutes
 
     /**
-     * True tant que l'utilisateur a l'app à l'écran. Positionné par MainActivity
-     * (onResume → true, onPause → false).
+     * True tant que l'utilisateur a l'app à l'écran (MainActivity : onResume / onPause).
      *
-     * 2026-08-06 : stopSync() n'est JAMAIS appelé sur onPause — le scope de sync survit
-     * donc à la mise en arrière-plan et startPeriodicSync continuait de puller toutes les
-     * tables tant que le processus vivait, écran éteint compris. On synchronisait pour
-     * personne, en pure perte d'egress (cause majeure du dépassement de quota du 2026-08-06).
+     * En arrière-plan : le pull périodique est suspendu tout de suite, et le temps réel est fermé après
+     * [BACKGROUND_GRACE_MS]. Le garder ouvert n'est PAS gratuit : tant qu'un appareil est abonné, Supabase
+     * relit le journal de la base environ une fois par seconde (10,4 millions de lectures en 125 jours,
+     * relevé du 20/12/2026). Au retour, on se réabonne et une relecture rattrape ce qui a changé.
      *
-     * On garde volontairement le Realtime abonné en arrière-plan (il est quasi gratuit et
-     * évite un cycle resubscribe coûteux au retour) ; seul le pull périodique est suspendu.
-     * Rien n'est perdu au retour : MainActivity.onResume appelle triggerPull().
-     *
-     * @Volatile car écrit depuis le thread UI et lu depuis la coroutine de sync (Dispatchers.IO).
+     * Le minuteur n'en dépend pas : il tourne dans TimerService et écrit par l'API.
      */
     @Volatile
     var isForeground: Boolean = true
+        private set
+
+    private const val BACKGROUND_GRACE_MS = 30_000L
+    /** Une reconnexion ne relance pas une relecture complète si la dernière a moins de 2 min : elle la reporte. */
+    private const val MIN_RECONNECT_PULL_MS = 120_000L
+
+    private val lifecycleScope = CoroutineScope(Dispatchers.IO + SupervisorJob() + CoroutineExceptionHandler { _, e ->
+        Log.w(TAG, "Lifecycle error swallowed: ${e.message}")
+    })
+    /** Fermeture et réouverture ne se chevauchent jamais. */
+    private val lifecycleMutex = Mutex()
+    private var closeJob: Job? = null
+    private var pausedUserId: String? = null
+    @Volatile
+    private var lastPullStartedAt = 0L
+
+    fun onForeground() {
+        isForeground = true
+        closeJob?.cancel()
+        closeJob = null
+        lifecycleScope.launch {
+            lifecycleMutex.withLock {
+                val userId = pausedUserId
+                if (userId != null && isForeground) {
+                    Log.d(TAG, "Retour au premier plan : réouverture du temps réel")
+                    startSync(userId, resuming = true)
+                } else {
+                    SyncEngine.flushIfPending()
+                }
+            }
+        }
+    }
+
+    fun onBackground() {
+        isForeground = false
+        closeJob?.cancel()
+        closeJob = lifecycleScope.launch {
+            delay(BACKGROUND_GRACE_MS)
+            // Une fois commencée, la fermeture va au bout : une réouverture attend le verrou.
+            withContext(NonCancellable) {
+                lifecycleMutex.withLock { if (!isForeground) closeForBackground() }
+            }
+        }
+    }
+
+    private suspend fun closeForBackground() {
+        val userId = currentSyncUserId ?: return
+        Log.d(TAG, "Arrière-plan : fermeture du temps réel")
+        val scope = syncScope
+        // Même ordre que stopSync (A2.5) : désabonner AVANT d'annuler le scope.
+        try { realtimeChannel?.unsubscribe() } catch (e: Exception) { Log.w(TAG, "unsubscribe: ${e.message}") }
+        scope?.cancel()
+        syncScope = null
+        realtimeChannel = null
+        currentSyncUserId = null
+        pausedUserId = userId
+        try { SupabaseClientProvider.client.realtime.disconnect() } catch (e: Exception) { Log.w(TAG, "disconnect: ${e.message}") }
+    }
 
     // A2.5 — Swallows uncaught exceptions from Realtime subscription cleanup.
     // supabase-kt 2.6.1 has a race condition in CallbackManagerImpl.removeCallbackById
@@ -96,7 +156,8 @@ object RealtimeSyncManager {
         this.db = db
     }
 
-    fun startSync(userId: String) {
+    /** @param resuming retour d'arrière-plan : l'état « première relecture faite » est conservé. */
+    fun startSync(userId: String, resuming: Boolean = false) {
         // Idempotent guard: AuthViewModel calls startSync from both restoreSession()
         // and sessionStatusFlow.collect — they can fire within milliseconds of each
         // other during app cold-start. Without this guard, the 2nd call's internal
@@ -108,7 +169,8 @@ object RealtimeSyncManager {
             Log.d(TAG, "startSync($userId) skipped — already running with same user")
             return
         }
-        stopSync()
+        if (!resuming) stopSync()
+        pausedUserId = null
         currentSyncUserId = userId
         val scope = CoroutineScope(Dispatchers.IO + SupervisorJob() + swallowRealtimeRaces)
         syncScope = scope
@@ -118,7 +180,7 @@ object RealtimeSyncManager {
                 realtimeChannel = ch
 
                 subscribeToTable<DayTaskDto>(ch, "day_tasks", userId, scope,
-                    onUpsert = { dto -> db?.dayTaskDao()?.upsert(dto.toEntity()) },
+                    onUpsert = { dto -> db?.let { applyRemoteDayTask(it, dto) }?.let { SyncEngine.upsertDayTask(it) } },
                     onDeleteById = { id -> db?.dayTaskDao()?.deleteById(id) }
                 )
                 subscribeToTable<PomodoroSessionDto>(ch, "pomodoro_sessions", userId, scope,
@@ -189,18 +251,9 @@ object RealtimeSyncManager {
                 Log.d(TAG, "All $subCount Realtime subscriptions registered, calling channel.subscribe()")
                 ch.subscribe()
 
-                // A1 (F6) — One-shot startup cleanup of stale sync_queue entries for routines.
-                // Was previously inside RoutineRepository.pullRoutinesFromSupabase (one-shot at app start).
-                // Must NOT be moved into pullSync() because pullSync() now runs every 5 min
-                // (and on reconnect, onResume) — this would nuke pending offline routine mutations
-                // (relevant once D3 ships routine creation on mobile).
-                try {
-                    db?.syncQueueDao()?.deleteByEntityType("routines")
-                    db?.syncQueueDao()?.deleteByEntityType("routine_items")
-                } catch (e: Exception) {
-                    Log.w(TAG, "Failed to clear stale sync_queue routines: ${e.message}")
-                }
-
+                // Envoyer avant de relire. (L'ancien nettoyage effaçait ici, à chaque démarrage, les
+                // modifications de routines pas encore envoyées.)
+                SyncEngine.flush(force = true)
                 pullSync(userId)
                 monitorReconnect(userId, scope)
                 startPeriodicSync(userId, scope)
@@ -231,6 +284,7 @@ object RealtimeSyncManager {
         syncScope = null
         realtimeChannel = null
         currentSyncUserId = null
+        pausedUserId = null
         SyncStatusManager.resetFirstPullCompleted()
     }
 
@@ -279,6 +333,7 @@ object RealtimeSyncManager {
     // ── Pull sync (catch-up on startup, reconnect, onResume, and periodic) ────
 
     private suspend fun pullSync(userId: String) {
+        lastPullStartedAt = System.currentTimeMillis()
         SyncStatusManager.setSyncing()
         val db = db ?: return
         try {
@@ -296,8 +351,10 @@ object RealtimeSyncManager {
             val domains = fetchAllUserRows<DomainDto>("domains", userId)
             if (domains.isNotEmpty()) {
                 db.withTransaction {
+                    val pending = pendingFor(db, "domains")
                     db.domainDao().deleteAll()
-                    domains.forEach { db.domainDao().insert(it.toEntity()) }
+                    domains.filterNot { pending.isPending(it.id) }.forEach { db.domainDao().insert(it.toEntity()) }
+                    pending.upserts.values.forEach { db.domainDao().insert(Json.decodeFromString<DomainDto>(it).toEntity()) }
                 }
                 Log.d(TAG, "Pulled ${domains.size} domains in ${System.currentTimeMillis() - tDomains}ms")
             } else {
@@ -311,8 +368,10 @@ object RealtimeSyncManager {
             val templates = fetchAllUserRows<TaskTemplateDto>("task_templates", userId)
             if (templates.isNotEmpty()) {
                 db.withTransaction {
+                    val pending = pendingFor(db, "task_templates")
                     db.taskTemplateDao().deleteAll()
-                    templates.forEach { db.taskTemplateDao().insert(it.toEntity()) }
+                    templates.filterNot { pending.isPending(it.id) }.forEach { db.taskTemplateDao().insert(it.toEntity()) }
+                    pending.upserts.values.forEach { db.taskTemplateDao().insert(Json.decodeFromString<TaskTemplateDto>(it).toEntity()) }
                 }
                 Log.d(TAG, "Pulled ${templates.size} task_templates in ${System.currentTimeMillis() - tTemplates}ms")
             } else {
@@ -322,19 +381,22 @@ object RealtimeSyncManager {
             // ── Pomodoro sessions: upsert-only ─────────────────────────────────
             val tSessions = System.currentTimeMillis()
             val sessions = fetchAllUserRows<PomodoroSessionDto>("pomodoro_sessions", userId)
-            sessions.forEach { db.pomodoroSessionDao().upsert(it.toEntity()) }
+            val pendingSessions = pendingFor(db, "pomodoro_sessions")
+            sessions.filterNot { pendingSessions.isPending(it.id) }.forEach { db.pomodoroSessionDao().upsert(it.toEntity()) }
             Log.d(TAG, "Pulled ${sessions.size} pomodoro_sessions in ${System.currentTimeMillis() - tSessions}ms")
 
             // ── Subtasks: upsert-only ──────────────────────────────────────────
             val tSubtasks = System.currentTimeMillis()
             val subtasks = fetchAllUserRows<SubtaskDto>("subtasks", userId)
-            subtasks.forEach { db.subtaskDao().upsert(it.toEntity()) }
+            val pendingSubtasks = pendingFor(db, "subtasks")
+            subtasks.filterNot { pendingSubtasks.isPending(it.id) }.forEach { db.subtaskDao().upsert(it.toEntity()) }
             Log.d(TAG, "Pulled ${subtasks.size} subtasks in ${System.currentTimeMillis() - tSubtasks}ms")
 
             // ── Goals: upsert-only ─────────────────────────────────────────────
             val tGoals = System.currentTimeMillis()
             val goals = fetchAllUserRows<GoalDto>("goals", userId)
-            goals.forEach { db.goalDao().upsert(it.toEntity()) }
+            val pendingGoals = pendingFor(db, "goals")
+            goals.filterNot { pendingGoals.isPending(it.id) }.forEach { db.goalDao().upsert(it.toEntity()) }
             Log.d(TAG, "Pulled ${goals.size} goals in ${System.currentTimeMillis() - tGoals}ms")
 
             // ── Daily reflections: upsert-with-collision-check (Story 24-1 Sprint 22 Epic 24) ─
@@ -343,7 +405,9 @@ object RealtimeSyncManager {
             // si race cross-device génère un id différent côté serveur.
             val tReflections = System.currentTimeMillis()
             val reflections = fetchAllUserRows<DailyReflectionDto>("daily_reflections", userId)
+            val pendingReflections = pendingFor(db, "daily_reflections")
             for (dto in reflections) {
+                if (pendingReflections.isPending(dto.id)) continue
                 val entity = dto.toEntity()
                 val existing = db.dailyReflectionDao().getByPeriodKey(entity.userId, entity.periodKey)
                 if (existing != null && existing.id != entity.id) {
@@ -360,15 +424,18 @@ object RealtimeSyncManager {
             val tRoutines = System.currentTimeMillis()
             val routines = fetchAllUserRows<RoutineDto>("routines", userId)
             db.withTransaction {
-                for (dto in routines) db.routineDao().deleteRoutine(dto.id)
-                for (dto in routines) db.routineDao().upsertRoutine(dto.toEntity())
+                val pending = pendingFor(db, "routines")
+                val received = routines.filterNot { pending.isPending(it.id) }
+                for (dto in received) db.routineDao().deleteRoutine(dto.id)
+                for (dto in received) db.routineDao().upsertRoutine(dto.toEntity())
             }
             Log.d(TAG, "Pulled ${routines.size} routines in ${System.currentTimeMillis() - tRoutines}ms")
 
             // ── Routine items: upsert-only ─────────────────────────────────────
             val tRoutineItems = System.currentTimeMillis()
             val routineItems = fetchAllUserRows<RoutineItemDto>("routine_items", userId)
-            routineItems.forEach { db.routineDao().upsertRoutineItem(it.toEntity()) }
+            val pendingRoutineItems = pendingFor(db, "routine_items")
+            routineItems.filterNot { pendingRoutineItems.isPending(it.id) }.forEach { db.routineDao().upsertRoutineItem(it.toEntity()) }
             Log.d(TAG, "Pulled ${routineItems.size} routine_items in ${System.currentTimeMillis() - tRoutineItems}ms")
 
             // ── Projects: clear-then-replace (referential integrity with day_tasks.project_id)
@@ -380,8 +447,10 @@ object RealtimeSyncManager {
                 val projects = fetchAllUserRows<ProjectDto>("projects", userId)
                 if (projects.isNotEmpty()) {
                     db.withTransaction {
+                        val pending = pendingFor(db, "projects")
                         db.projectDao().deleteAll()
-                        projects.forEach { db.projectDao().upsert(it.toEntity()) }
+                        projects.filterNot { pending.isPending(it.id) }.forEach { db.projectDao().upsert(it.toEntity()) }
+                        pending.upserts.values.forEach { db.projectDao().upsert(Json.decodeFromString<ProjectDto>(it).toEntity()) }
                     }
                     Log.d(TAG, "Pulled ${projects.size} projects in ${System.currentTimeMillis() - tProjects}ms")
                 } else {
@@ -393,8 +462,10 @@ object RealtimeSyncManager {
                 val tags = fetchAllUserRows<TagDto>("tags", userId)
                 if (tags.isNotEmpty()) {
                     db.withTransaction {
+                        val pending = pendingFor(db, "tags")
                         db.tagDao().deleteAll()
-                        tags.forEach { db.tagDao().upsert(it.toEntity()) }
+                        tags.filterNot { pending.isPending(it.id) }.forEach { db.tagDao().upsert(it.toEntity()) }
+                        pending.upserts.values.forEach { db.tagDao().upsert(Json.decodeFromString<TagDto>(it).toEntity()) }
                     }
                     Log.d(TAG, "Pulled ${tags.size} tags in ${System.currentTimeMillis() - tTags}ms")
                 } else {
@@ -406,48 +477,18 @@ object RealtimeSyncManager {
             val tTasks = System.currentTimeMillis()
             val tasks = fetchAllUserRows<DayTaskDto>("day_tasks", userId)
             val remoteIds = tasks.map { it.id }.toSet()
+            val toSendBack = mutableListOf<DayTaskEntity>()
 
             db.withTransaction {
-                // F1 — Mobile only ever enqueues "UPSERT" or "DELETE" (verified in SyncEngine).
-                //      "INSERT" filter from desktop port was wrong.
-                val pending = db.syncQueueDao().getAll().filter { it.entityType == "day_tasks" }
-                val pendingUpsertIds = pending.filter { it.operation == "UPSERT" }.map { it.entityId }.toSet()
-                val pendingDeleteIds = pending.filter { it.operation == "DELETE" }.map { it.entityId }.toSet()
-
-                val localIds = db.dayTaskDao().getAllIdsForUser(userId)
-
-                // Delete locals absent from remote, protecting pending upserts (local newer)
-                // and pending deletes (already removed locally, awaiting flush).
-                //
-                // Story 31-6 — garde isNotEmpty : sans elle, une réponse 200 SANS aucune ligne
-                // (RLS pas encore appliquée sur une session fraîche, JWT non propagé) vidait
-                // remoteIds et supprimait la TOTALITÉ des tâches locales. Un échec réseau est
-                // sans danger — fetchAllUserRows throw et le catch englobant annule toute
-                // réconciliation partielle (F3). C'est la réponse vide *réussie* qui détruit.
-                //
-                // Les quatre tables clear-then-replace ci-dessus (domains, task_templates,
-                // projects, tags) étaient déjà gardées ; la réconciliation, pourtant l'opération
-                // la plus destructrice, ne l'était pas. Même écart que côté desktop (story 31-1).
-                if (tasks.isNotEmpty()) {
-                    for (localId in localIds) {
-                        if (localId !in remoteIds &&
-                            localId !in pendingUpsertIds &&
-                            localId !in pendingDeleteIds
-                        ) {
-                            db.dayTaskDao().deleteById(localId)
-                        }
-                    }
-                } else {
-                    Log.w(TAG, "day_tasks fetch returned 0 rows — skipping local deletions to preserve data")
-                }
-
-                // Upsert remote rows, skipping any with pending local mutations
-                // (UPSERT = local more recent ; DELETE = must not re-insert).
+                val pending = pendingFor(db, "day_tasks")
+                val confirmed = db.dayTaskDao().getServerConfirmedIds(userId)
+                taskIdsToDelete(confirmed, remoteIds, pending).forEach { db.dayTaskDao().deleteById(it) }
                 for (dto in tasks) {
-                    if (dto.id in pendingUpsertIds || dto.id in pendingDeleteIds) continue
-                    db.dayTaskDao().upsert(dto.toEntity())
+                    if (pending.isPending(dto.id)) continue
+                    applyRemoteDayTask(db, dto)?.let { toSendBack.add(it) }
                 }
             }
+            toSendBack.forEach { SyncEngine.upsertDayTask(it) }
             Log.d(TAG, "Pulled ${tasks.size} day_tasks in ${System.currentTimeMillis() - tTasks}ms (reconciled)")
 
             SyncStatusManager.setSynced()
@@ -466,6 +507,7 @@ object RealtimeSyncManager {
     private fun monitorReconnect(userId: String, scope: CoroutineScope) {
         scope.launch {
             var wasConnected = false
+            var catchUp: Job? = null
             SupabaseClientProvider.client.realtime.status.collect { status ->
                 val isNowConnected = status == Realtime.Status.CONNECTED
                 if (!isNowConnected && wasConnected) {
@@ -474,8 +516,12 @@ object RealtimeSyncManager {
                 // Vrai reconnect = on passe de déconnecté à connecté → pull de rattrapage
                 // (récupère les events manqués pendant la coupure). Avant : `&& wasConnected`
                 // qui ne se déclenchait jamais sur une reconnexion réelle.
-                if (isNowConnected && !wasConnected) {
-                    pullSync(userId)
+                // Un canal qui oscille ne relance pas une relecture à chaque fois : elle est reportée, jamais perdue.
+                if (isNowConnected && !wasConnected && catchUp?.isActive != true) {
+                    catchUp = scope.launch {
+                        delay((lastPullStartedAt + MIN_RECONNECT_PULL_MS - System.currentTimeMillis()).coerceAtLeast(0L))
+                        pullSync(userId)
+                    }
                 }
                 wasConnected = isNowConnected
             }
@@ -509,6 +555,36 @@ object RealtimeSyncManager {
                 }
             }
         }
+    }
+
+    /** Une modification locale attend d'être envoyée : la copie locale fait foi, on n'écrase pas. */
+    private suspend fun hasPendingMutation(table: String, id: String?): Boolean =
+        id != null && db?.let { pendingFor(it, table).isPending(id) } == true
+
+    private suspend fun pendingFor(db: AppDatabase, table: String): PendingMutations =
+        pendingMutations(db.syncQueueDao().getAll(), table)
+
+    /**
+     * Applique une tâche venue du serveur. Renvoie la tâche à renvoyer au serveur si un doublon de routine
+     * local a été fusionné, sinon null.
+     */
+    private suspend fun applyRemoteDayTask(db: AppDatabase, dto: DayTaskDto): DayTaskEntity? {
+        val remote = dto.toEntity()
+        val routineItemId = remote.routineItemId
+        val date = remote.date
+        val duplicate = if (routineItemId != null && date != null) {
+            db.dayTaskDao().findRoutineDuplicate(routineItemId, date, remote.id)
+        } else null
+        if (duplicate == null) {
+            db.dayTaskDao().upsert(remote)
+            return null
+        }
+        // Le serveur refuserait toujours la copie locale (une seule tâche par routine et par jour).
+        val merged = mergeRoutineDuplicate(remote, duplicate)
+        db.dayTaskDao().deleteById(duplicate.id)
+        db.syncQueueDao().deleteForEntity(duplicate.id, "day_tasks")
+        db.dayTaskDao().upsert(merged)
+        return merged.takeIf { it != remote }
     }
 
     // ── Per-table subscription helper ─────────────────────────────────────────
@@ -563,16 +639,19 @@ object RealtimeSyncManager {
                         try {
                             when (action) {
                                 is PostgresAction.Insert -> {
+                                    if (hasPendingMutation(table, action.record["id"]?.jsonPrimitive?.contentOrNull)) return@collect
                                     Log.d(TAG, "Realtime INSERT on $table")
                                     onUpsert(action.decodeRecord())
                                 }
                                 is PostgresAction.Update -> {
+                                    if (hasPendingMutation(table, action.record["id"]?.jsonPrimitive?.contentOrNull)) return@collect
                                     Log.d(TAG, "Realtime UPDATE on $table")
                                     onUpsert(action.decodeRecord())
                                 }
                                 is PostgresAction.Delete -> {
                                     val id = action.oldRecord["id"]?.jsonPrimitive?.contentOrNull
                                     Log.d(TAG, "Realtime DELETE on $table id=$id")
+                                    if (hasPendingMutation(table, id)) return@collect
                                     if (id != null) onDeleteById(id)
                                     else Log.w(TAG, "DELETE on $table missing id in oldRecord: ${action.oldRecord}")
                                 }

@@ -19,21 +19,40 @@ import com.agenticfocus.data.entity.TaskTemplateEntity
 import com.agenticfocus.data.supabase.SupabaseClientProvider
 import com.agenticfocus.data.supabase.dto.toDto
 import io.github.jan.supabase.postgrest.from
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.sync.Mutex
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import java.util.concurrent.ConcurrentHashMap
 
 object SyncEngine {
 
     private var syncQueueDao: SyncQueueDao? = null
     private var connectivityProvider: () -> Boolean = { isConnectedDefault() }
     private var context: Context? = null
+    @Volatile
     var currentUserId: String = ""
+
+    private val flushMutex = Mutex()
+    @Volatile
+    private var runAgain = false
+    private val nextAttemptAt = ConcurrentHashMap<String, Long>()
+    private var replayer: suspend (SyncQueueEntity) -> Boolean = { replayEntry(it) }
+    private var onDayTaskSent: suspend (String) -> Unit = {}
+    private var now: () -> Long = { System.currentTimeMillis() }
 
     fun initialize(
         context: Context?,
         syncQueueDao: SyncQueueDao,
-        connectivityProvider: (() -> Boolean)? = null
+        connectivityProvider: (() -> Boolean)? = null,
+        replayer: (suspend (SyncQueueEntity) -> Boolean)? = null,
+        now: () -> Long = { System.currentTimeMillis() },
+        onDayTaskSent: suspend (String) -> Unit = {}
     ) {
+        this.replayer = replayer ?: { replayEntry(it) }
+        this.now = now
+        this.onDayTaskSent = onDayTaskSent
+        nextAttemptAt.clear()
         this.context = context?.applicationContext
         this.syncQueueDao = syncQueueDao
         this.connectivityProvider = connectivityProvider ?: { isConnectedDefault() }
@@ -49,249 +68,76 @@ object SyncEngine {
         return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     }
 
-    // ── DayTask ───────────────────────────────────────────────────────────────
+    // ── Écritures : toujours dans la file D'ABORD, puis envoi ──────────────────
+    // Avant, l'envoi direct précédait la file : une ancienne entrée pouvait repartir après une modification
+    // plus récente, et une fermeture de l'app pendant l'envoi perdait la modification.
 
-    suspend fun upsertDayTask(entity: DayTaskEntity) {
-        val dto = entity.toDto(currentUserId)
-        if (isConnected()) {
-            if (!tryUpsert("day_tasks") { SupabaseClientProvider.client.from("day_tasks").upsert(dto) }) {
-                enqueue("day_tasks", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("day_tasks", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
+    suspend fun upsertDayTask(entity: DayTaskEntity) =
+        enqueueAndSend("day_tasks", entity.id, "UPSERT", Json.encodeToString(entity.toDto(currentUserId)))
 
-    suspend fun deleteDayTask(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("day_tasks", id)) {
-                enqueue("day_tasks", id, "DELETE", "{}")
-            }
-        } else {
-            enqueue("day_tasks", id, "DELETE", "{}")
-        }
-    }
+    suspend fun deleteDayTask(id: String) = enqueueAndSend("day_tasks", id, "DELETE", "{}")
 
-    // ── PomodoroSession ───────────────────────────────────────────────────────
+    suspend fun upsertPomodoroSession(entity: PomodoroSessionEntity) =
+        enqueueAndSend("pomodoro_sessions", entity.id, "UPSERT", Json.encodeToString(entity.toDto(currentUserId)))
 
-    suspend fun upsertPomodoroSession(entity: PomodoroSessionEntity) {
-        val dto = entity.toDto(currentUserId)
-        if (isConnected()) {
-            if (!tryUpsert("pomodoro_sessions") { SupabaseClientProvider.client.from("pomodoro_sessions").upsert(dto) }) {
-                enqueue("pomodoro_sessions", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("pomodoro_sessions", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
+    suspend fun upsertDomain(entity: DomainEntity) =
+        enqueueAndSend("domains", entity.id, "UPSERT", Json.encodeToString(entity.toDto(currentUserId)))
 
-    // ── Domain ────────────────────────────────────────────────────────────────
+    suspend fun deleteDomain(id: String) = enqueueAndSend("domains", id, "DELETE", "{}")
 
-    suspend fun upsertDomain(entity: DomainEntity) {
-        val dto = entity.toDto(currentUserId)
-        if (isConnected()) {
-            if (!tryUpsert("domains") { SupabaseClientProvider.client.from("domains").upsert(dto) }) {
-                enqueue("domains", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("domains", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
+    suspend fun upsertTemplate(entity: TaskTemplateEntity) =
+        enqueueAndSend("task_templates", entity.id, "UPSERT", Json.encodeToString(entity.toDto(currentUserId)))
 
-    suspend fun deleteDomain(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("domains", id)) {
-                enqueue("domains", id, "DELETE", "{}")
-            }
-        } else {
-            enqueue("domains", id, "DELETE", "{}")
-        }
-    }
+    suspend fun deleteTemplate(id: String) = enqueueAndSend("task_templates", id, "DELETE", "{}")
 
-    // ── TaskTemplate ──────────────────────────────────────────────────────────
+    suspend fun upsertSubtask(entity: SubtaskEntity) =
+        enqueueAndSend("subtasks", entity.id, "UPSERT", Json.encodeToString(entity.toDto(currentUserId)))
 
-    suspend fun upsertTemplate(entity: TaskTemplateEntity) {
-        val dto = entity.toDto(currentUserId)
-        if (isConnected()) {
-            if (!tryUpsert("task_templates") { SupabaseClientProvider.client.from("task_templates").upsert(dto) }) {
-                enqueue("task_templates", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("task_templates", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
+    suspend fun deleteSubtask(id: String) = enqueueAndSend("subtasks", id, "DELETE", "{}")
 
-    suspend fun deleteTemplate(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("task_templates", id)) {
-                enqueue("task_templates", id, "DELETE", "{}")
-            }
-        } else {
-            enqueue("task_templates", id, "DELETE", "{}")
-        }
-    }
+    suspend fun upsertGoal(entity: GoalEntity) =
+        enqueueAndSend("goals", entity.id, "UPSERT", Json.encodeToString(entity.toDto(currentUserId)))
 
-    // ── Subtask ───────────────────────────────────────────────────────────────
+    suspend fun deleteGoal(id: String) = enqueueAndSend("goals", id, "DELETE", "{}")
 
-    suspend fun upsertSubtask(entity: SubtaskEntity) {
-        val dto = entity.toDto(currentUserId)
-        if (isConnected()) {
-            if (!tryUpsert("subtasks") { SupabaseClientProvider.client.from("subtasks").upsert(dto) }) {
-                enqueue("subtasks", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("subtasks", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
+    suspend fun upsertDailyReflection(entity: DailyReflectionEntity) =
+        enqueueAndSend("daily_reflections", entity.id, "UPSERT", Json.encodeToString(entity.toDto()))
 
-    suspend fun deleteSubtask(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("subtasks", id)) {
-                enqueue("subtasks", id, "DELETE", "{}")
-            }
-        } else {
-            enqueue("subtasks", id, "DELETE", "{}")
-        }
-    }
+    suspend fun deleteDailyReflection(id: String) = enqueueAndSend("daily_reflections", id, "DELETE", "{}")
 
-    // ── Goal ──────────────────────────────────────────────────────────────────
+    suspend fun upsertRoutine(entity: RoutineEntity) =
+        enqueueAndSend("routines", entity.id, "UPSERT", Json.encodeToString(entity.toDto()))
 
-    suspend fun upsertGoal(entity: GoalEntity) {
-        val dto = entity.toDto(currentUserId)
-        if (isConnected()) {
-            if (!tryUpsert("goals") { SupabaseClientProvider.client.from("goals").upsert(dto) }) {
-                enqueue("goals", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("goals", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
+    suspend fun deleteRoutine(id: String) = enqueueAndSend("routines", id, "DELETE", "{}")
 
-    suspend fun deleteGoal(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("goals", id)) {
-                enqueue("goals", id, "DELETE", "{}")
-            }
-        } else {
-            enqueue("goals", id, "DELETE", "{}")
-        }
-    }
+    suspend fun upsertRoutineItem(entity: RoutineItemEntity) =
+        enqueueAndSend("routine_items", entity.id, "UPSERT", Json.encodeToString(entity.toDto()))
 
-    // ── DailyReflection (Story 24-1 Sprint 22 Epic 24) ────────────────────────
+    suspend fun deleteRoutineItem(id: String) = enqueueAndSend("routine_items", id, "DELETE", "{}")
 
-    suspend fun upsertDailyReflection(entity: DailyReflectionEntity) {
-        val dto = entity.toDto()
-        if (isConnected()) {
-            if (!tryUpsert("daily_reflections") { SupabaseClientProvider.client.from("daily_reflections").upsert(dto) }) {
-                enqueue("daily_reflections", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("daily_reflections", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
+    suspend fun upsertProject(entity: ProjectEntity) =
+        enqueueAndSend("projects", entity.id, "UPSERT", Json.encodeToString(entity.toDto()))
 
-    suspend fun deleteDailyReflection(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("daily_reflections", id)) {
-                enqueue("daily_reflections", id, "DELETE", "{}")
-            }
-        } else {
-            enqueue("daily_reflections", id, "DELETE", "{}")
-        }
-    }
+    suspend fun deleteProject(id: String) = enqueueAndSend("projects", id, "DELETE", "{}")
 
-    // ── Routine ───────────────────────────────────────────────────────────────
+    suspend fun upsertTag(entity: TagEntity) =
+        enqueueAndSend("tags", entity.id, "UPSERT", Json.encodeToString(entity.toDto()))
 
-    suspend fun upsertRoutine(entity: RoutineEntity) {
-        val dto = entity.toDto()
-        if (isConnected()) {
-            if (!tryUpsert("routines") { SupabaseClientProvider.client.from("routines").upsert(dto) }) {
-                enqueue("routines", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("routines", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
-
-    suspend fun deleteRoutine(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("routines", id)) enqueue("routines", id, "DELETE", "{}")
-        } else {
-            enqueue("routines", id, "DELETE", "{}")
-        }
-    }
-
-    // ── RoutineItem ───────────────────────────────────────────────────────────
-
-    suspend fun upsertRoutineItem(entity: RoutineItemEntity) {
-        val dto = entity.toDto()
-        if (isConnected()) {
-            if (!tryUpsert("routine_items") { SupabaseClientProvider.client.from("routine_items").upsert(dto) }) {
-                enqueue("routine_items", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("routine_items", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
-
-    suspend fun deleteRoutineItem(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("routine_items", id)) enqueue("routine_items", id, "DELETE", "{}")
-        } else {
-            enqueue("routine_items", id, "DELETE", "{}")
-        }
-    }
-
-    // ── Project — Story 17-8 / Sprint 17 ──────────────────────────────────────
-
-    suspend fun upsertProject(entity: ProjectEntity) {
-        val dto = entity.toDto()
-        if (isConnected()) {
-            if (!tryUpsert("projects") { SupabaseClientProvider.client.from("projects").upsert(dto) }) {
-                enqueue("projects", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("projects", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
-
-    suspend fun deleteProject(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("projects", id)) enqueue("projects", id, "DELETE", "{}")
-        } else {
-            enqueue("projects", id, "DELETE", "{}")
-        }
-    }
-
-    // ── Tag — Story 22-2 / Sprint 20 ──────────────────────────────────────────
-
-    suspend fun upsertTag(entity: TagEntity) {
-        val dto = entity.toDto()
-        if (isConnected()) {
-            if (!tryUpsert("tags") { SupabaseClientProvider.client.from("tags").upsert(dto) }) {
-                enqueue("tags", entity.id, "UPSERT", Json.encodeToString(dto))
-            }
-        } else {
-            enqueue("tags", entity.id, "UPSERT", Json.encodeToString(dto))
-        }
-    }
-
-    suspend fun deleteTag(id: String) {
-        if (isConnected()) {
-            if (!tryDelete("tags", id)) enqueue("tags", id, "DELETE", "{}")
-        } else {
-            enqueue("tags", id, "DELETE", "{}")
-        }
-    }
+    suspend fun deleteTag(id: String) = enqueueAndSend("tags", id, "DELETE", "{}")
 
     // ── Flush (process offline queue) ─────────────────────────────────────────
 
-    suspend fun flush() {
-        // Mode local : ne JAMAIS flusher. Chaque tentative échouerait, ferait grimper
-        // retryCount jusqu'à MAX_RETRIES, et les UPSERT bloqués seraient alors purgés
-        // (voir la boucle ci-dessous) — soit une perte sèche des modifications faites
-        // hors ligne. Les entrées doivent juste attendre le prochain vrai signIn.
-        //
+    /**
+     * Envoie la file. Une entrée n'est JAMAIS effacée sans confirmation du serveur : avant, une création ou
+     * modification était purgée après 5 échecs, puis la relecture suivante supprimait la tâche du téléphone.
+     *
+     * Un échec espace les essais de cette entrée (30 s à 10 min) sans bloquer les autres. Après
+     * [MAX_CONSECUTIVE_FAILURES] échecs d'affilée, le serveur est considéré en panne : on s'arrête là.
+     *
+     * @param force ignore l'attente entre deux essais (retour du réseau ou au premier plan).
+     */
+    suspend fun flush(force: Boolean = false) {
+        // Mode local : ne JAMAIS flusher, les entrées attendent le prochain vrai signIn.
         // Repositionner OFFLINE est indispensable : AgenticFocusApp.onAvailable appelle
         // setSyncing() AVANT flush(). Un simple `return` laisserait le statut coincé sur
         // SYNCING et l'indicateur tournerait indéfiniment.
@@ -300,37 +146,71 @@ object SyncEngine {
             return
         }
         val dao = syncQueueDao ?: return
-        SyncStatusManager.setSyncing()
-        try {
-            val entries = dao.getAll()
-            for (entry in entries) {
-                if (entry.retryCount >= MAX_RETRIES) {
-                    // Keep stuck DELETE entries in queue — they shield pullSync from re-inserting
-                    // locally-deleted tasks whose remote delete is still failing.
-                    // Purge stuck UPSERTs (no shield purpose, just stale data).
-                    if (entry.operation != "DELETE") dao.deleteById(entry.id)
-                    continue
-                }
-                val success = replayEntry(entry)
-                if (success) dao.deleteById(entry.id)
-                else dao.incrementRetry(entry.id)
-            }
+        // Pas encore connecté à un compte : le serveur refuserait tout, on garde la file intacte.
+        if (currentUserId.isBlank()) {
             SyncStatusManager.setSynced()
-        } catch (_: Exception) {
-            SyncStatusManager.setError()
+            return
         }
+        runAgain = true
+        // Un seul envoi à la fois. Si un envoi est en cours, il refera un passage grâce à runAgain.
+        while (runAgain && flushMutex.tryLock()) {
+            try {
+                runAgain = false
+                drain(dao, force)
+            } finally {
+                flushMutex.unlock()
+            }
+        }
+    }
+
+    private suspend fun drain(dao: SyncQueueDao, force: Boolean) {
+        if (dao.getAll().isEmpty()) {
+            SyncStatusManager.setSynced()
+            return
+        }
+        SyncStatusManager.setSyncing()
+        // Lignes dont une entrée a échoué ou attend : les entrées suivantes de la même ligne ne doivent pas la doubler.
+        val blocked = HashSet<String>()
+        var consecutiveFailures = 0
+        while (consecutiveFailures < MAX_CONSECUTIVE_FAILURES) {
+            // Relue à chaque tour : une modification faite pendant l'envoi remplace l'ancienne.
+            val entry = nextEntry(dao.getAll(), blocked, force) ?: break
+            if (replayer(entry)) {
+                if (entry.entityType == "day_tasks" && entry.operation == "UPSERT") onDayTaskSent(entry.entityId)
+                dao.deleteById(entry.id)
+                nextAttemptAt.remove(entry.id)
+                consecutiveFailures = 0
+            } else {
+                dao.incrementRetry(entry.id)
+                nextAttemptAt[entry.id] = now() + retryDelayMs(entry.retryCount + 1)
+                blocked.add(entry.rowKey())
+                consecutiveFailures++
+            }
+        }
+        if (dao.getAll().isEmpty()) SyncStatusManager.setSynced() else SyncStatusManager.setError()
+    }
+
+    private fun nextEntry(entries: List<SyncQueueEntity>, blocked: MutableSet<String>, force: Boolean): SyncQueueEntity? {
+        for (e in entries) {
+            if (e.rowKey() in blocked) continue
+            if (!force && now() < (nextAttemptAt[e.id] ?: 0L)) {
+                blocked.add(e.rowKey())
+                continue
+            }
+            return e
+        }
+        return null
+    }
+
+    private fun SyncQueueEntity.rowKey() = "$entityType/$entityId"
+
+    /** Passage périodique : ne fait rien, et ne change pas le statut affiché, si la file est vide. */
+    suspend fun flushIfPending() {
+        val dao = syncQueueDao ?: return
+        if (isConnected() && dao.getAll().isNotEmpty()) flush()
     }
 
     // ── Private helpers ───────────────────────────────────────────────────────
-
-    private suspend fun tryUpsert(table: String, block: suspend () -> Unit): Boolean {
-        return try {
-            block()
-            true
-        } catch (e: Exception) {
-            false
-        }
-    }
 
     private suspend fun tryDelete(table: String, id: String): Boolean {
         return try {
@@ -338,25 +218,30 @@ object SyncEngine {
                 filter { eq("id", id) }
             }
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             false
         }
     }
 
+    private suspend fun enqueueAndSend(entityType: String, entityId: String, operation: String, payload: String) {
+        enqueue(entityType, entityId, operation, payload)
+        if (isConnected()) flush()
+    }
+
     private suspend fun enqueue(entityType: String, entityId: String, operation: String, payload: String) {
         val dao = syncQueueDao ?: return
-        // Dedup: discard stale UPSERT entries for the same entity before inserting the fresh one
-        if (operation == "UPSERT") {
-            dao.deletePendingUpserts(entityId, entityType)
-        }
-        dao.insert(
-            SyncQueueEntity(
-                entityType = entityType,
-                entityId = entityId,
-                operation = operation,
-                payload = payload
-            )
+        val entry = SyncQueueEntity(
+            entityType = entityType,
+            entityId = entityId,
+            operation = operation,
+            payload = payload
         )
+        // Insérer AVANT de retirer les anciennes : une interruption entre les deux ne perd rien.
+        // Une suppression retire aussi les modifications en attente, sinon elles recréeraient la ligne.
+        dao.insert(entry)
+        dao.deleteSupersededUpserts(entityId, entityType, entry.id)
     }
 
     private suspend fun replayEntry(entry: SyncQueueEntity): Boolean {
@@ -417,10 +302,12 @@ object SyncEngine {
                 else -> { /* unknown table — discard */ }
             }
             true
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Exception) {
             false
         }
     }
 
-    const val MAX_RETRIES = 5
+    const val MAX_CONSECUTIVE_FAILURES = 3
 }

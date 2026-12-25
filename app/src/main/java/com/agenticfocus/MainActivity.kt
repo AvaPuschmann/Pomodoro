@@ -127,7 +127,7 @@ class MainActivity : ComponentActivity() {
         // Doit être positionné AVANT les early-returns ci-dessous, sinon le flag reste
         // faux pour un utilisateur non encore authentifié et le pull périodique ne
         // repartirait jamais après un login.
-        RealtimeSyncManager.isForeground = true
+        RealtimeSyncManager.onForeground()
         val userId = authenticatedUserId ?: return
         val repo = routineRepo ?: return
         // A1 (F8) — Catch-up on Realtime events potentially missed while in background.
@@ -139,9 +139,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Suspend le pull périodique en arrière-plan (egress). Le Realtime reste abonné ;
-        // le rattrapage est assuré par triggerPull() dans onResume ci-dessus.
-        RealtimeSyncManager.isForeground = false
+        // Suspend le pull périodique, et ferme le temps réel si l'app reste en arrière-plan.
+        RealtimeSyncManager.onBackground()
     }
 
     override fun onNewIntent(intent: Intent) {

@@ -45,5 +45,8 @@ data class DayTaskEntity(
     @ColumnInfo(name = "is_completed", defaultValue = "0") val isCompleted: Boolean = false,
     @ColumnInfo(name = "source", defaultValue = "NULL") val source: String? = null,
     @ColumnInfo(name = "routine_item_id", defaultValue = "NULL") val routineItemId: String? = null,
-    @ColumnInfo(name = "project_id") val projectId: String? = null
+    @ColumnInfo(name = "project_id") val projectId: String? = null,
+    /** Dernière fois que le serveur a confirmé posséder cette tâche. null = jamais confirmée, donc jamais
+     *  supprimée par une relecture. Donnée locale, absente du DTO. Colonne créée par MIGRATION_20_21. */
+    @ColumnInfo(name = "server_synced_at") val serverSyncedAt: Long? = null
 )

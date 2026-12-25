@@ -48,6 +48,20 @@ class SyncEngineTest {
         )
     }
 
+    private var clock = 1_000_000L
+    private val confirmed = mutableListOf<String>()
+
+    private fun initReplayer(replayer: suspend (SyncQueueEntity) -> Boolean) {
+        SyncEngine.initialize(
+            context = null,
+            syncQueueDao = fakeDao,
+            connectivityProvider = { true },
+            replayer = replayer,
+            now = { clock },
+            onDayTaskSent = { confirmed.add(it) }
+        )
+    }
+
     // ── Online: upsert goes directly (queue stays empty) ─────────────────────
 
     @Test
@@ -117,43 +131,88 @@ class SyncEngineTest {
         assertEquals(1, entries[0].retryCount)
     }
 
+    /** Correctif « sans perte » : l'ancien test exigeait la purge, qui faisait perdre la modification. */
     @Test
-    fun `flush discards stuck UPSERT entries at MAX_RETRIES`() = runBlocking {
-        initOnline()
-        fakeDao.insert(SyncQueueEntity(
-            id = "q-max-upsert",
-            entityType = "day_tasks",
-            entityId = "task-x",
-            operation = "UPSERT",
-            payload = "{}",
-            retryCount = SyncEngine.MAX_RETRIES
-        ))
+    fun `une modification n'est jamais effacee, meme apres de nombreux echecs`() = runBlocking {
+        initReplayer { false }
+        SyncEngine.upsertDayTask(sampleDayTask)
+        SyncEngine.deleteDayTask("task-2")
+        repeat(20) { SyncEngine.flush(force = true) }
+        assertEquals(listOf("UPSERT", "DELETE"), fakeDao.getAll().map { it.operation })
+    }
+
+    @Test
+    fun `apres une panne du serveur, la file repart sans coupure de reseau`() = runBlocking {
+        var up = false
+        val sent = mutableListOf<String>()
+        initReplayer { if (up) sent.add(it.entityId); up }
+        SyncEngine.upsertDayTask(sampleDayTask)
+        up = true
+        SyncEngine.flushIfPending()
+        assertEquals(emptyList<String>(), sent) // attente de 30 s apres l'echec
+        clock += RETRY_BASE_MS
+        SyncEngine.flushIfPending()
+        assertEquals(listOf("task-1"), sent)
+        assertEquals(0, fakeDao.getAll().size)
+        assertEquals(listOf("task-1"), confirmed)
+    }
+
+    @Test
+    fun `serveur en panne - on s'arrete apres 3 echecs au lieu d'essayer toute la file`() = runBlocking {
+        initOffline()
+        repeat(10) { SyncEngine.upsertDayTask(sampleDayTask.copy(id = "t$it")) }
+        var calls = 0
+        initReplayer { calls++; false }
         SyncEngine.flush()
+        assertEquals(3, calls)
+    }
+
+    @Test
+    fun `une entree refusee ne bloque pas les autres`() = runBlocking {
+        val sent = mutableListOf<String>()
+        initReplayer { if (it.entityId == "refusee") false else sent.add(it.entityId) }
+        SyncEngine.upsertDayTask(sampleDayTask.copy(id = "refusee"))
+        SyncEngine.upsertDayTask(sampleDayTask.copy(id = "ok"))
+        assertEquals(listOf("ok"), sent)
+        assertEquals(listOf("refusee"), fakeDao.getAll().map { it.entityId })
+    }
+
+    @Test
+    fun `une suppression retire la modification en attente, sinon la tache reapparaitrait`() = runBlocking {
+        initOffline()
+        SyncEngine.upsertDayTask(sampleDayTask)
+        SyncEngine.deleteDayTask("task-1")
+        assertEquals(listOf("DELETE"), fakeDao.getAll().map { it.operation })
+    }
+
+    @Test
+    fun `une modification faite pendant l'envoi part ensuite, l'ancienne ne passe pas apres`() = runBlocking {
+        val names = mutableListOf<String>()
+        initReplayer { e ->
+            if (names.isEmpty()) {
+                names.add("ancienne")
+                SyncEngine.upsertDayTask(sampleDayTask.copy(name = "Nouvelle"))
+            } else {
+                assertTrue(e.payload.contains("Nouvelle"))
+                names.add("nouvelle")
+            }
+            true
+        }
+        SyncEngine.upsertDayTask(sampleDayTask)
+        assertEquals(listOf("ancienne", "nouvelle"), names)
         assertEquals(0, fakeDao.getAll().size)
     }
 
-    /**
-     * Story 31-3 — l'ancien test insérait un DELETE et attendait qu'il soit purgé.
-     * Le comportement a changé délibérément depuis : un DELETE bloqué est CONSERVÉ, car il
-     * sert de bouclier à pullSync — sans lui, la réconciliation ressusciterait une tâche
-     * supprimée localement dont la suppression distante échoue encore. Seuls les UPSERT
-     * bloqués sont purgés (ils ne protègent rien, ils ne portent que de la donnée périmée).
-     * Le test est scindé pour documenter cette asymétrie plutôt que d'ajuster un compteur.
-     */
     @Test
-    fun `flush keeps stuck DELETE entries at MAX_RETRIES as a pullSync shield`() = runBlocking {
-        initOnline()
-        fakeDao.insert(SyncQueueEntity(
-            id = "q-max-delete",
-            entityType = "day_tasks",
-            entityId = "task-x",
-            operation = "DELETE",
-            payload = "{}",
-            retryCount = SyncEngine.MAX_RETRIES
-        ))
-        SyncEngine.flush()
+    fun `sans compte connecte, la file reste intacte`() = runBlocking {
+        initOffline()
+        SyncEngine.upsertDayTask(sampleDayTask)
+        SyncEngine.currentUserId = ""
+        var calls = 0
+        initReplayer { calls++; true }
+        SyncEngine.flush(force = true)
+        assertEquals(0, calls)
         assertEquals(1, fakeDao.getAll().size)
-        assertEquals("DELETE", fakeDao.getAll().first().operation)
     }
 
     @Test
@@ -194,30 +253,11 @@ class FakeSyncQueueDao : SyncQueueDao {
     override suspend fun getAll(): List<SyncQueueEntity> =
         store.sortedBy { it.createdAt }
 
-    // Story 31-3 — implémentation manquante depuis l'ajout de deletePendingUpserts au DAO
-    // (commit c7db724, stabilité du Day Planner) : le fake n'avait jamais été mis à jour et
-    // la compilation des tests était cassée. `assembleDebug` ne compile pas les sources de
-    // test, l'écart est donc passé inaperçu.
-    override suspend fun deletePendingUpserts(entityId: String, entityType: String) {
-        store.removeIf { it.entityId == entityId && it.entityType == entityType && it.operation == "UPSERT" }
+    override suspend fun deleteSupersededUpserts(entityId: String, entityType: String, keepId: String) {
+        store.removeIf { it.entityId == entityId && it.entityType == entityType && it.operation == "UPSERT" && it.id != keepId }
     }
 
-    override suspend fun deleteById(id: String) {
-        store.removeIf { it.id == id }
-    }
-
-    override suspend fun incrementRetry(id: String) {
-        val idx = store.indexOfFirst { it.id == id }
-        if (idx >= 0) {
-            store[idx] = store[idx].copy(retryCount = store[idx].retryCount + 1)
-        }
-    }
-
-    override suspend fun deleteWhereRetryExceeds(maxRetry: Int) {
-        store.removeIf { it.retryCount >= maxRetry }
-    }
-
-    override suspend fun deleteByEntityType(entityType: String) {
-        store.removeIf { it.entityType == entityType }
+    override suspend fun deleteForEntity(entityId: String, entityType: String) {
+        store.removeIf { it.entityId == entityId && it.entityType == entityType }
     }
 }

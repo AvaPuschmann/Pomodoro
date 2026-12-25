@@ -91,8 +91,7 @@ class StandaloneModeTest {
 
     @Test
     fun `flush ne purge PAS un UPSERT bloque en mode local`() = runBlocking {
-        // Hors mode local, un UPSERT à MAX_RETRIES est purgé (cf. SyncEngineTest).
-        // En mode local il doit survivre : c'est une modification hors ligne de l'utilisateur.
+        // Une entrée n'est jamais purgée (cf. SyncEngineTest), et en mode local on n'essaie même pas : c'est une modification hors ligne de l'utilisateur.
         fakeDao.insert(
             SyncQueueEntity(
                 id = "q-stuck",
@@ -100,7 +99,7 @@ class StandaloneModeTest {
                 entityId = "task-y",
                 operation = "UPSERT",
                 payload = "{}",
-                retryCount = SyncEngine.MAX_RETRIES,
+                retryCount = 50,
             )
         )
         StandaloneMode.enable("user-123")
@@ -142,24 +141,18 @@ class RecordingSyncQueueDao : SyncQueueDao {
         store.removeIf { it.id == id }
     }
 
-    override suspend fun deletePendingUpserts(entityId: String, entityType: String) {
-        deleteCallCount++
-        store.removeIf {
-            it.entityId == entityId && it.entityType == entityType && it.operation == "UPSERT"
-        }
-    }
-
     override suspend fun incrementRetry(id: String) {
         val i = store.indexOfFirst { it.id == id }
         if (i >= 0) store[i] = store[i].copy(retryCount = store[i].retryCount + 1)
     }
 
-    override suspend fun deleteByEntityType(entityType: String) {
-        store.removeIf { it.entityType == entityType }
+    override suspend fun deleteSupersededUpserts(entityId: String, entityType: String, keepId: String) {
+        deleteCallCount++
+        store.removeIf { it.entityId == entityId && it.entityType == entityType && it.operation == "UPSERT" && it.id != keepId }
     }
 
-    override suspend fun deleteWhereRetryExceeds(maxRetry: Int) {
+    override suspend fun deleteForEntity(entityId: String, entityType: String) {
         deleteCallCount++
-        store.removeIf { it.retryCount >= maxRetry }
+        store.removeIf { it.entityId == entityId && it.entityType == entityType }
     }
 }
